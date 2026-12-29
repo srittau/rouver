@@ -61,6 +61,37 @@ Sub-routers:
 >>> router.add_sub_router("parent", sub_router)
 ```
 
+## Error responses
+
+Routers return HTML error pages by default. To return JSON for an API while
+keeping HTML for the rest of the site, give the API its own router.
+
+```python
+>>> from rouver.exceptions import format_exception_as_json
+>>> from rouver.router import Router
+>>> site = Router()
+>>> api = Router(exception_formatter=format_exception_as_json)
+>>> site.add_sub_router("api", api)
+```
+
+A request for a missing `/api/item` returns HTTP 404 with the following body.
+
+```json
+{"status": 404, "message": "Path '/item' not found."}
+```
+
+For `ArgumentsError`, the JSON also includes an `arguments` object mapping
+each invalid field to its error message. Unexpected exceptions are logged
+and formatted as a generic 500 error.
+
+You can also assign a callable to `router.exception_formatter`. It receives
+a Werkzeug `HTTPException` and returns `(content_type, body)`, where the
+content type is a string and the body is bytes. Rouver sets the status,
+calculates the content length, and preserves headers such as `Allow` and
+`WWW-Authenticate`. If the formatter raises, the router logs the failure
+and falls back to HTML. Setting `router.error_handling = False` lets
+unexpected exceptions and formatter failures propagate.
+
 ## Argument Handling
 
 ```python

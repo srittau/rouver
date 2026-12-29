@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Iterable, Sequence
@@ -7,10 +8,10 @@ from http import HTTPStatus
 
 import pytest
 from werkzeug.datastructures import WWWAuthenticate
-from werkzeug.exceptions import Unauthorized
+from werkzeug.exceptions import HTTPException, Unauthorized
 from werkzeug.wrappers import Request
 
-from rouver.exceptions import ArgumentsError
+from rouver.exceptions import ArgumentsError, format_exception_as_json
 from rouver.router import LOGGER_NAME, Router
 from rouver.types import (
     StartResponse,
@@ -791,6 +792,125 @@ class TestRouter:
         sr.assert_status(HTTPStatus.OK)
 
     # Error Handling
+
+    def test_custom_exception_formatter(self) -> None:
+        def as_text(error: HTTPException) -> tuple[str, bytes]:
+            return "text/plain", f"Error {error.code}".encode()
+
+        router = setup_router()
+        router.exception_formatter = as_text
+        sr = StubStartResponse()
+        body = self.handle_wsgi(router, default_environment(), "GET", "/x", sr)
+
+        sr.assert_status(HTTPStatus.NOT_FOUND)
+        sr.assert_header_equals("Content-Type", "text/plain")
+        sr.assert_header_equals("Content-Length", "9")
+        assert b"".join(body) == b"Error 404"
+
+    def test_json_sub_router(self) -> None:
+        router = setup_router()
+        api = Router(exception_formatter=format_exception_as_json)
+        router.add_sub_router("api", api)
+        sr = StubStartResponse()
+        path = "/api/café".encode("utf-8").decode("latin-1")
+        body = self.handle_wsgi(router, default_environment(), "GET", path, sr)
+        sr.assert_status(HTTPStatus.NOT_FOUND)
+        sr.assert_header_equals(
+            "Content-Type", "application/json; charset=utf-8"
+        )
+        assert json.loads(b"".join(body)) == {
+            "status": 404,
+            "message": "Path '/café' not found.",
+        }
+
+        sr = StubStartResponse()
+        self.handle_wsgi(router, default_environment(), "GET", "/missing", sr)
+        sr.assert_header_equals("Content-Type", "text/html; charset=utf-8")
+
+    def test_json_method_not_allowed(self) -> None:
+        router = Router(exception_formatter=format_exception_as_json)
+        router.add_routes([("foo", "GET", fail_if_called)])
+        sr = StubStartResponse()
+        body = self.handle_wsgi(
+            router, default_environment(), "POST", "/foo", sr
+        )
+        sr.assert_status(HTTPStatus.METHOD_NOT_ALLOWED)
+        sr.assert_header_equals("Allow", "GET")
+        assert json.loads(b"".join(body)) == {
+            "status": 405,
+            "message": "Method 'POST' not allowed. Please try GET.",
+        }
+
+    def test_json_http_exception(self) -> None:
+        challenge = WWWAuthenticate("Test")
+
+        def handle(_: WSGIEnvironment, __: StartResponse) -> Iterable[bytes]:
+            raise Unauthorized("Foo < Bar", www_authenticate=challenge)
+
+        router = setup_router()
+        router.exception_formatter = format_exception_as_json
+        router.add_routes([("foo", "GET", handle)])
+        sr = StubStartResponse()
+        body = self.handle_wsgi(
+            router, default_environment(), "GET", "/foo", sr
+        )
+        sr.assert_status(HTTPStatus.UNAUTHORIZED)
+        sr.assert_header_equals("WWW-Authenticate", str(challenge))
+        sr.assert_header_equals(
+            "Content-Type", "application/json; charset=utf-8"
+        )
+        assert json.loads(b"".join(body)) == {
+            "status": 401,
+            "message": "Foo < Bar",
+        }
+
+    def test_json_arguments_error(self) -> None:
+        def handle(_: WSGIEnvironment, __: StartResponse) -> Iterable[bytes]:
+            raise ArgumentsError({"count": "must be an integer"})
+
+        router = Router(exception_formatter=format_exception_as_json)
+        router.add_routes([("foo", "GET", handle)])
+        sr = StubStartResponse()
+        body = self.handle_wsgi(
+            router, default_environment(), "GET", "/foo", sr
+        )
+        sr.assert_status(HTTPStatus.BAD_REQUEST)
+        assert json.loads(b"".join(body)) == {
+            "status": 400,
+            "message": "invalid arguments",
+            "arguments": {"count": "must be an integer"},
+        }
+
+    def test_json_internal_error(self) -> None:
+        def handle(_: WSGIEnvironment, __: StartResponse) -> Iterable[bytes]:
+            raise RuntimeError("private details")
+
+        router = Router(exception_formatter=format_exception_as_json)
+        router.add_routes([("foo", "GET", handle)])
+        sr = StubStartResponse()
+        body = self.handle_wsgi(
+            router, default_environment(), "GET", "/foo", sr
+        )
+        sr.assert_status(HTTPStatus.INTERNAL_SERVER_ERROR)
+        assert json.loads(b"".join(body)) == {
+            "status": 500,
+            "message": "Internal server error.",
+        }
+
+    def test_broken_exception_formatter(self) -> None:
+        def broken(_: HTTPException) -> tuple[str, bytes]:
+            raise RuntimeError("formatter failed")
+
+        router = Router(exception_formatter=broken)
+        sr = StubStartResponse()
+        body = self.handle_wsgi(router, default_environment(), "GET", "/x", sr)
+        sr.assert_status(HTTPStatus.NOT_FOUND)
+        sr.assert_header_equals("Content-Type", "text/html; charset=utf-8")
+        assert b"".join(body).startswith(b"<!DOCTYPE html>")
+
+        router.error_handling = False
+        with pytest.raises(RuntimeError, match="formatter failed"):
+            self.handle_wsgi(router, default_environment(), "GET", "/x")
 
     def test_internal_error_page(self) -> None:
         def handle(_: WSGIEnvironment, __: StartResponse) -> Iterable[bytes]:
