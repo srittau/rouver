@@ -5,6 +5,7 @@
 ### Added
 
 - Add support for Python 3.15.
+- Handle `HEAD` requests on `GET` routes unless a `HEAD` route is defined.
 
 ### Changed
 

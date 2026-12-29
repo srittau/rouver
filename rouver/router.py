@@ -5,7 +5,7 @@ import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from enum import Enum
 from http import HTTPStatus
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
 from werkzeug.exceptions import HTTPException, MethodNotAllowed, NotFound
@@ -16,12 +16,17 @@ from rouver.html import bad_arguments_page, http_status_page
 from rouver.response import respond_with_html
 from rouver.types import (
     BadArgumentsDict,
+    Header,
     RouteDescription,
     RouteTemplateHandler,
     StartResponse,
+    StartResponseReturnType,
     WSGIApplication,
     WSGIEnvironment,
 )
+
+if TYPE_CHECKING:
+    from _typeshed import OptExcInfo
 
 LOGGER_NAME = "rouver"
 
@@ -45,6 +50,13 @@ class Router:
         self.error_handling = True
 
     def __call__(
+        self, environment: WSGIEnvironment, start_response: StartResponse
+    ) -> Iterable[bytes]:
+        if environment.get("REQUEST_METHOD", "").upper() == "HEAD":
+            return _handle_head(self._handle, environment, start_response)
+        return self._handle(environment, start_response)
+
+    def _handle(
         self, environment: WSGIEnvironment, start_response: StartResponse
     ) -> Iterable[bytes]:
         try:
@@ -175,6 +187,34 @@ class _SubRouterHandler:
         self.router = router
 
 
+def _handle_head(
+    app: WSGIApplication,
+    environment: WSGIEnvironment,
+    start_response: StartResponse,
+) -> Iterable[bytes]:
+    started = False
+
+    def start_head(
+        status: str,
+        headers: list[Header],
+        exc_info: OptExcInfo | None = None,
+    ) -> StartResponseReturnType:
+        nonlocal started
+        start_response(status, headers, exc_info)
+        started = True
+        return lambda data: None
+
+    response = app(environment, start_head)
+    try:
+        # WSGI apps can defer start_response until their first yield.
+        if not started:
+            next(iter(response), None)
+    finally:
+        if hasattr(response, "close"):
+            response.close()
+    return []
+
+
 def _dispatch(
     environment: WSGIEnvironment,
     start_response: StartResponse,
@@ -214,17 +254,18 @@ def _dispatch(
         if not matching_paths:
             raise NotFound()
 
-        matching_routes = [
-            m for m in matching_paths if m.method == request.method
-        ]
-        if not matching_routes:
-            valid_methods = sorted(set(m.method for m in matching_paths))
-            raise MethodNotAllowed(valid_methods)
+        for matcher in matching_paths:
+            if matcher.method == request.method:
+                return matcher
+        if request.method == "HEAD":
+            for matcher in matching_paths:
+                if matcher.method == "GET":
+                    return matcher
 
-        assert len(matching_routes) >= 1
-        # Workaround for https://github.com/python/mypy/issues/4345
-        assert isinstance(matching_routes[0], _RouteMatcher)
-        return matching_routes[0]
+        valid_methods = {m.method for m in matching_paths}
+        if "GET" in valid_methods:
+            valid_methods.add("HEAD")
+        raise MethodNotAllowed(sorted(valid_methods))
 
     def call_handler(matcher: _RouteMatcher) -> Iterable[bytes]:
         try:

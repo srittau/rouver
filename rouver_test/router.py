@@ -12,6 +12,7 @@ from werkzeug.wrappers import Request
 
 from rouver.exceptions import ArgumentsError
 from rouver.router import LOGGER_NAME, Router
+from rouver.test import create_request, run_wsgi_test
 from rouver.types import (
     StartResponse,
     WSGIApplication,
@@ -216,6 +217,57 @@ class TestRouter:
 
     # Method Handling
 
+    def test_head_uses_get_handler(self) -> None:
+        def handle(env: WSGIEnvironment, sr: StartResponse) -> Iterable[bytes]:
+            assert env["REQUEST_METHOD"] == "HEAD"
+            write = sr("200 OK", [("Content-Length", "3")])
+            write(b"fo")
+            return [b"o"]
+
+        router = setup_router()
+        router.add_routes([("foo", "GET", handle)])
+        response = run_wsgi_test(router, create_request("HEAD", "/foo"))
+        assert response.status == HTTPStatus.OK
+        assert response.get_header_value("Content-Length") == "3"
+        assert response.body == b""
+
+    def test_explicit_head_takes_precedence(self) -> None:
+        router = setup_router()
+        router.add_routes(
+            [("foo", "GET", fail_if_called), ("foo", "HEAD", handle_success)]
+        )
+        response = run_wsgi_test(router, create_request("HEAD", "/foo"))
+        assert response.status == HTTPStatus.OK
+        response = run_wsgi_test(router, create_request("POST", "/foo"))
+        assert response.get_header_value("Allow") == "GET, HEAD"
+
+    def test_head_closes_stream_after_headers(self) -> None:
+        closed = False
+
+        def stream(_: WSGIEnvironment, sr: StartResponse) -> Iterable[bytes]:
+            nonlocal closed
+            try:
+                sr("200 OK", [])
+                yield b"first chunk"
+                raise AssertionError("HEAD should not consume the stream")
+            finally:
+                closed = True
+
+        router = setup_router()
+        router.add_routes([("foo", "HEAD", stream)])
+        response = run_wsgi_test(router, create_request("HEAD", "/foo"))
+        assert response.status == HTTPStatus.OK
+        assert response.body == b""
+        assert closed
+
+    def test_head_without_get_route(self) -> None:
+        router = setup_router()
+        router.add_routes([("foo", "PUT", fail_if_called)])
+        response = run_wsgi_test(router, create_request("HEAD", "/foo"))
+        assert response.status == HTTPStatus.METHOD_NOT_ALLOWED
+        assert response.get_header_value("Allow") == "PUT"
+        assert response.body == b""
+
     def test_wrong_method_response_page(self) -> None:
         router = setup_router()
         env = default_environment()
@@ -224,15 +276,16 @@ class TestRouter:
         )
         response = self.handle_wsgi(router, env, "POST", "/foo")
         html = b"".join(response).decode("utf-8")
+        methods = "GET or HEAD or PUT"
         assert html == (
-            """<!DOCTYPE html>
+            f"""<!DOCTYPE html>
 <html>
     <head>
         <title>405 &#x2014; Method Not Allowed</title>
     </head>
     <body>
         <h1>405 &#x2014; Method Not Allowed</h1>
-        <p>Method &#x27;POST&#x27; not allowed. Please try GET or PUT.</p>
+        <p>Method &#x27;POST&#x27; not allowed. Please try {methods}.</p>
     </body>
 </html>
 """
@@ -245,8 +298,8 @@ class TestRouter:
         response = self.handle_wsgi(router, env, "G<T", "/foo")
         html = b"".join(response).decode("utf-8")
         assert (
-            "<p>Method &#x27;G&lt;T&#x27; not allowed. Please try GET.</p>"
-            in html
+            "<p>Method &#x27;G&lt;T&#x27; not allowed. "
+            "Please try GET or HEAD.</p>" in html
         )
 
     def test_wrong_method(self) -> None:
@@ -258,7 +311,7 @@ class TestRouter:
         sr = StubStartResponse()
         self.handle_wsgi(router, env, "POST", "/foo", sr)
         sr.assert_status(HTTPStatus.METHOD_NOT_ALLOWED)
-        sr.assert_header_equals("Allow", "GET, PUT")
+        sr.assert_header_equals("Allow", "GET, HEAD, PUT")
 
     def test_wrong_method__multiple_matches(self) -> None:
         router = setup_router()
@@ -269,7 +322,7 @@ class TestRouter:
         sr = StubStartResponse()
         self.handle_wsgi(router, env, "POST", "/foo", sr)
         sr.assert_status(HTTPStatus.METHOD_NOT_ALLOWED)
-        sr.assert_header_equals("Allow", "GET")
+        sr.assert_header_equals("Allow", "GET, HEAD")
 
     def test_call_right_method(self) -> None:
         router = setup_router()
