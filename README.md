@@ -24,6 +24,10 @@ A microframework for Python 3, based on werkzeug.
 ... ])
 ```
 
+Each `GET` route also handles `HEAD` requests unless an explicit `HEAD` route
+matches. The handler sees `HEAD` in `environ["REQUEST_METHOD"]`. The router
+returns the status and headers without sending the response body.
+
 Routes with placeholders:
 
 ```python
