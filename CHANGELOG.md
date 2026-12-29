@@ -5,6 +5,8 @@
 ### Added
 
 - Add support for Python 3.15.
+- Allow each router to customize error responses with an exception
+  formatter, including a built-in JSON formatter for APIs (#158).
 
 ### Changed
 

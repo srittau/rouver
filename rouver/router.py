@@ -8,14 +8,18 @@ from http import HTTPStatus
 from typing import Any
 from urllib.parse import unquote
 
-from werkzeug.exceptions import HTTPException, MethodNotAllowed, NotFound
+from werkzeug.exceptions import (
+    HTTPException,
+    InternalServerError,
+    MethodNotAllowed,
+    NotFound,
+)
 from werkzeug.wrappers import Request
 
-from rouver.exceptions import ArgumentsError
-from rouver.html import bad_arguments_page, http_status_page
-from rouver.response import respond_with_html
+from rouver.exceptions import format_exception_as_html
+from rouver.response import respond_with_content
 from rouver.types import (
-    BadArgumentsDict,
+    ExceptionFormatter,
     RouteDescription,
     RouteTemplateHandler,
     StartResponse,
@@ -38,11 +42,22 @@ def _split_path(s: str) -> list[str]:
 
 
 class Router:
-    def __init__(self) -> None:
+    """Route requests and format errors as HTML unless configured otherwise.
+
+    An exception formatter receives an HTTPException and returns a pair
+    consisting of the content type and the response body in bytes.
+    """
+
+    def __init__(
+        self,
+        *,
+        exception_formatter: ExceptionFormatter = format_exception_as_html,
+    ) -> None:
         self._handlers: list[_RouteHandler] = []
         self._sub_routers: list[_SubRouterHandler] = []
         self._template_handlers: dict[str, RouteTemplateHandler] = {}
         self.error_handling = True
+        self.exception_formatter = exception_formatter
 
     def __call__(
         self, environment: WSGIEnvironment, start_response: StartResponse
@@ -54,15 +69,30 @@ class Router:
                 self._handlers,
                 self._sub_routers,
                 self._template_handlers,
+                self._format_exception,
             )
         except Exception:
-            if self.error_handling:
-                logging.getLogger(LOGGER_NAME).exception(
-                    "error while handling request"
-                )
-                return _respond_internal_server_error(start_response)
-            else:
+            if not self.error_handling:
                 raise
+            logging.getLogger(LOGGER_NAME).exception(
+                "error while handling request"
+            )
+            return _respond_http_exception(
+                start_response,
+                InternalServerError("Internal server error."),
+                self._format_exception,
+            )
+
+    def _format_exception(self, error: HTTPException) -> tuple[str, bytes]:
+        try:
+            return self.exception_formatter(error)
+        except Exception:
+            if not self.error_handling:
+                raise
+            logging.getLogger(LOGGER_NAME).exception(
+                "error while formatting exception"
+            )
+            return format_exception_as_html(error)
 
     def add_routes(self, routes: Sequence[RouteDescription]) -> None:
         self._handlers.extend(
@@ -181,6 +211,7 @@ def _dispatch(
     handlers: Sequence[_RouteHandler],
     sub_routers: Sequence[_SubRouterHandler],
     template_handlers: Mapping[str, RouteTemplateHandler],
+    exception_formatter: ExceptionFormatter,
 ) -> Iterable[bytes]:
     request = Request(environment)
     path = _split_path(request.path[1:])
@@ -192,8 +223,8 @@ def _dispatch(
         except NotFound:
             pass
         except MethodNotAllowed as exc:
-            return _respond_method_not_allowed(
-                start_response, request.method, exc.valid_methods
+            return _respond_http_exception(
+                start_response, exc, exception_formatter
             )
         else:
             return call_handler(matcher)
@@ -205,7 +236,13 @@ def _dispatch(
         else:
             return call_sub_router(sub_matcher)
 
-        return _respond_not_found(environment, start_response)
+        # Werkzeug decodes the WSGI path for display.
+        path_info = request.path if environment.get("PATH_INFO") else ""
+        return _respond_http_exception(
+            start_response,
+            NotFound(f"Path '{path_info}' not found."),
+            exception_formatter,
+        )
 
     def find_route() -> _RouteMatcher:
         matchers = [_RouteMatcher(h, path, arguments) for h in handlers]
@@ -219,7 +256,14 @@ def _dispatch(
         ]
         if not matching_routes:
             valid_methods = sorted(set(m.method for m in matching_paths))
-            raise MethodNotAllowed(valid_methods)
+            methods = " or ".join(valid_methods)
+            raise MethodNotAllowed(
+                valid_methods,
+                description=(
+                    f"Method '{request.method}' not allowed. "
+                    f"Please try {methods}."
+                ),
+            )
 
         assert len(matching_routes) >= 1
         # Workaround for https://github.com/python/mypy/issues/4345
@@ -229,10 +273,10 @@ def _dispatch(
     def call_handler(matcher: _RouteMatcher) -> Iterable[bytes]:
         try:
             return matcher.call(environment, start_response)
-        except ArgumentsError as exc:
-            return _respond_arguments_error(start_response, exc.arguments)
         except HTTPException as exc:
-            return _respond_http_exception(start_response, exc)
+            return _respond_http_exception(
+                start_response, exc, exception_formatter
+            )
 
     def find_sub_router() -> _SubRouterMatcher:
         matchers = [
@@ -387,66 +431,23 @@ class _SubRouterMatcher(_MatcherBase):
         return self._router(environ, start_response)
 
 
-def _respond_not_found(
-    environment: WSGIEnvironment, start_response: StartResponse
-) -> Iterable[bytes]:
-    path = environment.get("PATH_INFO", "")
-    assert isinstance(path, str)
-    message = f"Path '{path}' not found."
-    page = http_status_page(HTTPStatus.NOT_FOUND, message=message)
-    return respond_with_html(start_response, page, status=HTTPStatus.NOT_FOUND)
-
-
-def _respond_method_not_allowed(
-    start_response: StartResponse,
-    method: str,
-    allowed_methods: Iterable[str] | None,
-) -> Iterable[bytes]:
-    method_string = " or ".join(allowed_methods or [])
-    message = "Method '{}' not allowed. Please try {}.".format(
-        method, method_string
-    )
-    html = http_status_page(HTTPStatus.METHOD_NOT_ALLOWED, message=message)
-    return respond_with_html(
-        start_response,
-        html,
-        status=HTTPStatus.METHOD_NOT_ALLOWED,
-        extra_headers=[("Allow", ", ".join(allowed_methods or []))],
-    )
-
-
-def _respond_internal_server_error(
-    start_response: StartResponse,
-) -> Iterable[bytes]:
-    html = http_status_page(
-        HTTPStatus.INTERNAL_SERVER_ERROR, message="Internal server error."
-    )
-    return respond_with_html(
-        start_response, html, status=HTTPStatus.INTERNAL_SERVER_ERROR
-    )
-
-
 def _respond_http_exception(
-    start_response: StartResponse, exception: HTTPException
+    start_response: StartResponse,
+    exception: HTTPException,
+    formatter: ExceptionFormatter,
 ) -> Iterable[bytes]:
     assert exception.code is not None
     status = HTTPStatus(exception.code)
-    html = http_status_page(status, message=exception.description or "")
+    content_type, body = formatter(exception)
     headers = [
-        h for h in exception.get_headers() if h[0].lower() != "content-type"
+        h
+        for h in exception.get_headers()
+        if h[0].lower() not in ("content-type", "content-length")
     ]
-    return respond_with_html(
+    return respond_with_content(
         start_response,
-        html,
+        body,
+        content_type=content_type,
         status=status,
         extra_headers=headers,
-    )
-
-
-def _respond_arguments_error(
-    start_response: StartResponse, arguments: BadArgumentsDict
-) -> Iterable[bytes]:
-    html = bad_arguments_page(arguments)
-    return respond_with_html(
-        start_response, html, status=HTTPStatus.BAD_REQUEST
     )

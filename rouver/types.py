@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
 
+from werkzeug.exceptions import HTTPException
 from werkzeug.wrappers import Request
 
 if TYPE_CHECKING:
@@ -42,3 +43,6 @@ RouteTemplateHandler: TypeAlias = Callable[
 ]
 
 BadArgumentsDict: TypeAlias = Mapping[str, str]
+
+# (exception) -> (content type, response body)
+ExceptionFormatter: TypeAlias = Callable[[HTTPException], tuple[str, bytes]]
